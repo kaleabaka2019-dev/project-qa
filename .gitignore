@@ -1,0 +1,4 @@
+build/
+qa
+*.qa
+.DS_Store
