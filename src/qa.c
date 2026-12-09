@@ -1,5 +1,6 @@
 #include <CommonCrypto/CommonCrypto.h>
 #include <CommonCrypto/CommonHMAC.h>
+#include <compression.h>
 #include <readpassphrase.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -8,6 +9,7 @@
 #include <unistd.h>
 
 #define NONCE_LEN 16
+#define META_LEN  8
 #define TAG_LEN   32
 
 static inline uint32_t rotl32(uint32_t val, int shift) {
@@ -116,7 +118,7 @@ int run_osascript(const char *cmd, char *out, size_t out_sz) {
 void notify_mac(const char *msg) {
     char cmd[1024];
     snprintf(cmd, sizeof(cmd),
-             "osascript -e 'display dialog %c%s%c with title %cProject ቃ%c buttons {%cOK%c} default button 1' >/dev/null 2>&1",
+             "osascript -e 'display dialog %c%s%c with title %cProject ቃ v1.2%c buttons {%cOK%c} default button 1' >/dev/null 2>&1",
              34, msg, 34, 34, 34, 34, 34);
     system(cmd);
 }
@@ -227,50 +229,74 @@ int process_vault(const char *mode, const char *fidel, const char *pass, const c
     if (strcmp(mode, "lock") == 0) {
         char out_path[512];
         snprintf(out_path, sizeof(out_path), "%s.qa", in_path);
-        size_t total_raw = NONCE_LEN + (size_t)fsize + TAG_LEN;
-        uint8_t *raw = malloc(total_raw);
-        if (!raw) { fclose(fin); return 1; }
 
-        arc4random_buf(raw, NONCE_LEN);
-        if (fsize > 0) fread(raw + NONCE_LEN, 1, (size_t)fsize, fin);
+        size_t orig_len = (size_t)fsize;
+        uint8_t *plain = malloc(orig_len > 0 ? orig_len : 1);
+        if (!plain) { fclose(fin); return 1; }
+        if (orig_len > 0) fread(plain, 1, orig_len, fin);
         fclose(fin);
 
+        uint8_t *comp = malloc(orig_len + 64);
+        size_t payload_len = orig_len;
+        const uint8_t *payload_ptr = plain;
+
+        if (comp && orig_len > 32) {
+            size_t c_sz = compression_encode_buffer(comp, orig_len, plain, orig_len, NULL, COMPRESSION_LZFSE);
+            if (c_sz > 0 && c_sz < orig_len) {
+                payload_len = c_sz;
+                payload_ptr = comp;
+            }
+        }
+
+        size_t total_raw = NONCE_LEN + META_LEN + payload_len + TAG_LEN;
+        uint8_t *raw = malloc(total_raw);
+        if (!raw) { free(plain); free(comp); return 1; }
+
+        arc4random_buf(raw, NONCE_LEN);
+        uint64_t orig_u64 = (uint64_t)orig_len;
+        memcpy(raw + NONCE_LEN, &orig_u64, META_LEN);
+        if (payload_len > 0) memcpy(raw + NONCE_LEN + META_LEN, payload_ptr, payload_len);
+
         derive_keys(fidel, pass, raw, enc_key, mac_key);
-        qa_chop_stream(raw + NONCE_LEN, (size_t)fsize, fidel_seed, enc_key);
+        qa_chop_stream(raw + NONCE_LEN, META_LEN + payload_len, fidel_seed, enc_key);
 
-        CCHmacContext hctx;
-        CCHmacInit(&hctx, kCCHmacAlgSHA256, mac_key, 32);
-        CCHmacUpdate(&hctx, raw, NONCE_LEN + (size_t)fsize);
-        CCHmacFinal(&hctx, raw + NONCE_LEN + (size_t)fsize);
 
-        FILE *fout = fopen(out_path, "wb");
-        uint8_t utf8_char[3];
-        for (size_t i = 0; i < total_raw; i++) { byte_to_fidel_utf8(raw[i], utf8_char); fwrite(utf8_char, 1, 3, fout); }
-        fclose(fout);
-
-        secure_shred(in_path);
-        if (is_gui) notify_mac("File locked into .qa Amharic fidels and original shredded!");
-        else printf("LOCKED & SHREDDED -> '%s' (%zu clean Amharic fidels)\n", out_path, total_raw);
-
-        memset_s(raw, total_raw, 0, total_raw);
-        free(raw);
-    } else {
-        size_t in_len = strlen(in_path);
-        if (in_len < 4 || strcmp(in_path + in_len - 3, ".qa") != 0) {
-            if (is_gui) notify_mac("Error: Selected file must end with .qa");
-
+CCHmacContext hctx;
+CCHmacInit(&hctx, kCCHmacAlgSHA256, mac_key, 32);
+CCHmacUpdate(&hctx, raw, NONCE_LEN + META_LEN + payload_len);
+CCHmacFinal(&hctx, raw + NONCE_LEN + META_LEN + payload_len);
+FILE *fout = fopen(out_path, "wb");
+uint8_t utf8_char[3];
+for (size_t i = 0; i < total_raw; i++) { byte_to_fidel_utf8(raw[i], utf8_char); fwrite(utf8_char, 1, 3, fout); }
+fclose(fout);
+secure_shred(in_path);
+if (is_gui) {
+char msg[256];
+snprintf(msg, sizeof(msg), "Compressed (%zuB -> %zuB), locked into .qa fidels & shredded!", orig_len, payload_len);
+notify_mac(msg);
+} else {
+printf("COMPRESSED (%zuB -> %zuB) & LOCKED -> '%s' (%zu fidels)\n", orig_len, payload_len, out_path, total_raw);
+}
+if (orig_len > 0) memset_s(plain, orig_len, 0, orig_len);
+if (comp) memset_s(comp, orig_len + 64, 0, orig_len + 64);
+memset_s(raw, total_raw, 0, total_raw);
+free(plain); free(comp); free(raw);
+} else {
+size_t in_len = strlen(in_path);
+if (in_len < 4 || strcmp(in_path + in_len - 3, ".qa") != 0) {
+if (is_gui) notify_mac("Error: Selected file must end with .qa");
 else printf("ERROR: File must end with .qa\n");
 fclose(fin); return 1;
 }
 char out_path[512];
 snprintf(out_path, sizeof(out_path), "%.*s", (int)(in_len - 3), in_path);
-if (fsize < (NONCE_LEN + TAG_LEN) * 3 || (fsize % 3) != 0) {
+if (fsize < (NONCE_LEN + META_LEN + TAG_LEN) * 3 || (fsize % 3) != 0) {
 if (is_gui) notify_mac("Error: Corrupted .qa file.");
 else printf("ERROR: Corrupted .qa file.\n");
 fclose(fin); return 1;
 }
 size_t total_raw = (size_t)fsize / 3;
-size_t cipher_len = total_raw - NONCE_LEN - TAG_LEN;
+size_t enc_body_len = total_raw - NONCE_LEN - TAG_LEN;
 uint8_t *fidel_buf = malloc((size_t)fsize);
 uint8_t *raw = malloc(total_raw);
 fread(fidel_buf, 1, (size_t)fsize, fin);
@@ -287,20 +313,35 @@ derive_keys(fidel, pass, raw, enc_key, mac_key);
 uint8_t calc_tag[TAG_LEN];
 CCHmacContext hctx;
 CCHmacInit(&hctx, kCCHmacAlgSHA256, mac_key, 32);
-CCHmacUpdate(&hctx, raw, NONCE_LEN + cipher_len);
+CCHmacUpdate(&hctx, raw, NONCE_LEN + enc_body_len);
 CCHmacFinal(&hctx, calc_tag);
-if (!secure_compare(raw + NONCE_LEN + cipher_len, calc_tag, TAG_LEN)) {
+if (!secure_compare(raw + NONCE_LEN + enc_body_len, calc_tag, TAG_LEN)) {
 if (is_gui) notify_mac("Security Alert: Wrong fidel, wrong password, or .qa file tampered with!");
 else printf("SECURITY ALERT: Wrong fidel, wrong password, or .qa file tampered with!\n");
 memset_s(raw, total_raw, 0, total_raw);
 free(raw); return 1;
 }
-qa_chop_stream(raw + NONCE_LEN, cipher_len, fidel_seed, enc_key);
+qa_chop_stream(raw + NONCE_LEN, enc_body_len, fidel_seed, enc_key);
+uint64_t orig_u64 = 0;
+memcpy(&orig_u64, raw + NONCE_LEN, META_LEN);
+size_t orig_len = (size_t)orig_u64;
+size_t payload_len = enc_body_len - META_LEN;
+const uint8_t *payload_ptr = raw + NONCE_LEN + META_LEN;
 FILE *fout = fopen(out_path, "wb");
-if (cipher_len > 0) fwrite(raw + NONCE_LEN, 1, cipher_len, fout);
+if (orig_len > payload_len && orig_len > 0) {
+uint8_t *restored = malloc(orig_len);
+if (restored) {
+size_t d_sz = compression_decode_buffer(restored, orig_len, payload_ptr, payload_len, NULL, COMPRESSION_LZFSE);
+if (d_sz == orig_len) fwrite(restored, 1, orig_len, fout);
+memset_s(restored, orig_len, 0, orig_len);
+free(restored);
+}
+} else if (payload_len > 0) {
+fwrite(payload_ptr, 1, payload_len, fout);
+}
 fclose(fout);
-if (is_gui) notify_mac("Authenticity verified! Original file restored.");
-else printf("UNLOCKED -> '%s' (%zu bytes verified authentic!)\n", out_path, cipher_len);
+if (is_gui) notify_mac("Authenticity verified & decompressed! Original file restored.");
+else printf("UNLOCKED & DECOMPRESSED -> '%s' (%zu bytes restored!)\n", out_path, orig_len);
 memset_s(raw, total_raw, 0, total_raw);
 free(raw);
 }
@@ -312,7 +353,7 @@ int main(int argc, char *argv[]) {
 if (argc == 2 && strcmp(argv[1], "gui") == 0) {
 char choice[32], fidel[32], pass[128], cmd[512];
 snprintf(cmd, sizeof(cmd),
-"osascript -e 'button returned of (display dialog %cPROJECT ቃ — Choose Mode:%c buttons {%cQuick Msg%c, %cUnlock (.qa)%c, %cLock File%c} default button 1)' 2>/dev/null",
+"osascript -e 'button returned of (display dialog %cPROJECT ቃ v1.2 — Choose Mode:%c buttons {%cQuick Msg%c, %cUnlock (.qa)%c, %cLock File%c} default button 1)' 2>/dev/null",
 34, 34, 34, 34, 34, 34, 34, 34);
 if (!run_osascript(cmd, choice, sizeof(choice))) return 0;
 if (strstr(choice, "Msg") != NULL) {
@@ -361,12 +402,12 @@ memset_s(msg_buf, sizeof(msg_buf), 0, sizeof(msg_buf));
 return res;
 }
 if (argc != 4 || (strcmp(argv[1], "lock") != 0 && strcmp(argv[1], "unlock") != 0)) {
-printf("PROJECT ቃ (v1.1) — Zero-Trace Fidel Vault\n");
+printf("PROJECT ቃ (v1.2) — Compressed Zero-Trace Fidel Vault\n");
 printf("Usage:\n");
 printf("  qa gui                      -> Native macOS pop-up (Quick Msg / Lock / Unlock)\n");
 printf("  qa msg               -> Instant text lock/unlock + clipboard copy\n");
-printf("  qa lock        -> Lock into .qa & shred original\n");
-printf("  qa unlock  <file.qa> -> Restore file after HMAC check\n");
+printf("  qa lock        -> LZFSE compress + lock into .qa & shred\n");
+printf("  qa unlock  <file.qa> -> Verify HMAC + decompress & restore file\n");
 return 1;
 }
 char pass[128];
